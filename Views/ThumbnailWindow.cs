@@ -104,8 +104,12 @@ public class ThumbnailWindow : Form
     /// int.MaxValue mute until explicitly cleared.</summary>
     public event Action<ThumbnailWindow, int>? AlertMuteRequested;
 
-    /// <summary>Raised from the Audio submenu. code: -1 = mute, 0..100 = set volume %.</summary>
+    /// <summary>Raised from the Audio submenu. code: -1 = mute, -2 = unmute (restore saved volume), 0..100 = set volume % (#124).</summary>
     public event Action<ThumbnailWindow, int>? AudioRequested;
+    /// <summary>Mute all clients' game audio (#124).</summary>
+    public event Action<ThumbnailWindow>? MuteAllAudioRequested;
+    /// <summary>Unmute all clients and restore each saved volume (#124).</summary>
+    public event Action<ThumbnailWindow>? UnmuteAllAudioRequested;
 
     /// <summary>Raised by the right-click "Close client" item (#115).</summary>
     public event Action<ThumbnailWindow>? CloseClientRequested;
@@ -186,9 +190,21 @@ public class ThumbnailWindow : Form
         w > 0 && h > 0 && double.IsFinite(w) && double.IsFinite(h) && double.IsFinite(w / h) && w / h > 0 ? w / h : null;
 
     /// <summary>Current per-client audio volume (0-100) for the right-click slider.
-    /// Set by ThumbnailManager from the saved per-client volume.</summary>
+    /// Set by ThumbnailManager from the saved per-client volume. Kept while muted so unmute can restore it (#124).</summary>
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     public int AudioVolume { get; set; } = 100;
+
+    /// <summary>Whether the player muted this client's game audio (#124). Drives the muted mark and menu label.</summary>
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public bool AudioMuted { get; private set; }
+
+    /// <summary>Show or hide the muted mark on the overlay (#124).</summary>
+    public void SetAudioMuted(bool muted)
+    {
+        if (AudioMuted == muted) return;
+        AudioMuted = muted;
+        _textOverlay?.SetAudioMuted(muted);
+    }
 
     // Right-click menu (v2.0.6; Fluent look and "Open ‹character›'s settings" in Plan 4): Views/ThumbnailMenu. Built on
     // the first right-click and reused; it re-reads its labels and this thumbnail's state each time it opens.
@@ -203,15 +219,18 @@ public class ThumbnailWindow : Form
             _menu ??= new ThumbnailMenu(
                 editLabel: () => LabelEditRequested?.Invoke(this),
                 mute: minutes => AlertMuteRequested?.Invoke(this, minutes),
-                audio: code => { if (code >= 0) AudioVolume = code; AudioRequested?.Invoke(this, code); },
+                audio: code => { if (code >= 0) { AudioVolume = code; SetAudioMuted(false); } AudioRequested?.Invoke(this, code); },
                 openSettings: () => SettingsRequested?.Invoke(this),
                 closeClient: () => CloseClientRequested?.Invoke(this),
                 endSnooze: key => SnoozeEndRequested?.Invoke(this, key),
-                endFrozen: () => EndFrozenRequested?.Invoke(this));
+                endFrozen: () => EndFrozenRequested?.Invoke(this),
+                muteAllAudio: () => MuteAllAudioRequested?.Invoke(this),
+                unmuteAllAudio: () => UnmuteAllAudioRequested?.Invoke(this));
             _menu.Refresh(new ThumbnailMenuState(CharacterName, SystemLookup?.Invoke(CharacterName), MutedUntilForMenu(), AudioVolume, DateTime.UtcNow)
             {
                 Snoozes = SnoozeLookup?.Invoke(CharacterName) ?? Array.Empty<EveMultiPreview.Services.EventSnooze>(),
                 Frozen = Mark == ClientMark.NotResponding,
+                AudioMuted = AudioMuted,
             });
             // IDEAS #13 (T6-I1): counted before it is shown, so that no thumbnail grows over it; taken away again when
             // it has closed (OnMenuClosed), when it did not open, and when showing it failed.
@@ -492,15 +511,25 @@ public class ThumbnailWindow : Form
         old?.Dispose();
     }
 
+    /// <summary>Drops the hidden owner WinForms gives a ShowInTaskbar=false form (#119). An OWNED window's z-order follows
+    /// its owner: Pooooooky's [Thumb:Stuck] log showed every stuck thumbnail with topmost=False beside swpOk=True and a
+    /// non-zero owner=, the raise succeeding and not holding. 3.1.4 cleared it in OnHandleCreated, but Form.CreateHandle
+    /// sets the owner AFTER base.CreateHandle raises that event (UpdateHandleWithOwner, then the "no taskbar entry
+    /// needs an owner" block), so it came straight back. WS_EX_TOOLWINDOW (CreateParams) keeps the thumbnail off the
+    /// taskbar and Alt+Tab without it. The topmost state is set again unowned, as the owned window may not have kept it.</summary>
+    protected override void CreateHandle()
+    {
+        base.CreateHandle();
+        if (!IsHandleCreated) return;
+        User32.SetWindowLongPtr(Handle, User32.GWLP_HWNDPARENT, IntPtr.Zero);
+        if (_isTopmost) SetBodyZOrder(User32.HWND_TOPMOST, User32.SWP_NOMOVE | User32.SWP_NOSIZE | User32.SWP_NOACTIVATE);
+    }
+
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
         _ownHwnd = Handle;
-        // Drop the hidden owner WinForms gives a ShowInTaskbar=false form (#119). An OWNED window's z-order follows its
-        // owner: a user's [Thumb:Stuck] log showed every stuck thumbnail with topmost=False beside swpOk=True and a
-        // non-zero owner=, the signature the crops had (#80/#87, CropWindow.OnLoaded). WS_EX_TOOLWINDOW (CreateParams)
-        // already keeps the thumbnail off the taskbar and Alt+Tab, so the owner buys nothing.
-        User32.SetWindowLongPtr(_ownHwnd, User32.GWLP_HWNDPARENT, IntPtr.Zero);
+        // The hidden owner is dropped in CreateHandle below, not here: WinForms sets it after this event (#119).
         // A radius set before the handle only stored the Region. Forget what it was made for, so it is pushed to the new HWND.
         _regionFor = default;
         ApplyCornerRegion();
@@ -1656,11 +1685,45 @@ public class ThumbnailWindow : Form
     /// <summary>#119: the result of the body's last z-order call, for <see cref="TopmostDiag"/>.</summary>
     private bool _lastSwpOk = true;
     private int _lastSwpErr;
+    /// <summary>#119: true when the last promote needed an AttachThreadInput assist to make WS_EX_TOPMOST stick.</summary>
+    private bool _lastTopmostAssist;
 
     private void SetBodyZOrder(IntPtr insertAfter, uint flags)
     {
+        _lastTopmostAssist = false;
         _lastSwpOk = User32.SetWindowPos(_ownHwnd, insertAfter, 0, 0, 0, 0, flags);
         _lastSwpErr = _lastSwpOk ? 0 : System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+
+        // Keep-above demotes to NOTOPMOST when you leave EVE, then promotes again when a
+        // client returns. On Pooooooky's 3.1.14 log that promote returned swpOk=True with
+        // owner=0x0 yet left topmost=False whenever EVE (not MultiPreview) owned the
+        // foreground; the same call stuck when MultiPreview was in front. Overlays took
+        // the bit. Borrow the foreground thread's input queue briefly so HWND_TOPMOST
+        // can enter the band, then detach — only for our own thumbnail HWND, never for
+        // focusing or raising an EVE client.
+        if (insertAfter != User32.HWND_TOPMOST || _ownHwnd == IntPtr.Zero) return;
+        if ((User32.GetWindowLong(_ownHwnd, User32.GWL_EXSTYLE) & User32.WS_EX_TOPMOST) != 0) return;
+
+        var fg = User32.GetForegroundWindow();
+        if (fg == IntPtr.Zero || fg == _ownHwnd) return;
+        uint ours = User32.GetCurrentThreadId();
+        uint theirs = User32.GetWindowThreadProcessId(fg, out _);
+        if (theirs == 0 || theirs == ours) return;
+        if (!User32.AttachThreadInput(ours, theirs, true)) return;
+        try
+        {
+            // HWND_TOP first can move the window within the normal band; TOPMOST then
+            // has a live z-order change to promote from. Measured useful when a bare
+            // TOPMOST after NOTOPMOST was ignored.
+            User32.SetWindowPos(_ownHwnd, User32.HWND_TOP, 0, 0, 0, 0, flags);
+            _lastSwpOk = User32.SetWindowPos(_ownHwnd, User32.HWND_TOPMOST, 0, 0, 0, 0, flags);
+            _lastSwpErr = _lastSwpOk ? 0 : System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            _lastTopmostAssist = true;
+        }
+        finally
+        {
+            User32.AttachThreadInput(ours, theirs, false);
+        }
     }
 
     /// <summary>Whether the body and its label overlay ACTUALLY carry WS_EX_TOPMOST, read from the OS (#119). A window
@@ -1684,7 +1747,7 @@ public class ThumbnailWindow : Form
         var overlayHwnd = _textOverlay?.GetHwnd() ?? IntPtr.Zero;
         var overlayOwner = overlayHwnd != IntPtr.Zero ? User32.GetWindowLongPtr(overlayHwnd, User32.GWLP_HWNDPARENT) : IntPtr.Zero;
         return $"'{CharacterName}' hwnd=0x{h.ToInt64():X} live=0x{live.ToInt64():X} alive={User32.IsWindow(h)} vis={User32.IsWindowVisible(h)} " +
-               $"topmost={body} cached={_isTopmost} owner=0x{owner.ToInt64():X} swpOk={_lastSwpOk} swpErr={_lastSwpErr} " +
+               $"topmost={body} cached={_isTopmost} owner=0x{owner.ToInt64():X} swpOk={_lastSwpOk} swpErr={_lastSwpErr} assist={_lastTopmostAssist} " +
                $"overlay=0x{overlayHwnd.ToInt64():X} overlayTopmost={overlay} overlayOwner=0x{overlayOwner.ToInt64():X} " +
                $"src=0x{_eveHwnd.ToInt64():X} srcIconic={(_eveHwnd != IntPtr.Zero && User32.IsIconic(_eveHwnd))}";
     }
